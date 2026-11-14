@@ -3,12 +3,21 @@ main = "src/index.ts"
 compatibility_date = "2024-12-01"
 compatibility_flags = ["nodejs_compat"]
 
+# calendizer.gpeake.com is attached in the dashboard (Workers > calendizer > Domains),
+# not as a route here. workers.dev stays on: feed URLs handed out there keep working,
+# and everything else there redirects to APP_ORIGIN.
+workers_dev = true
+
 # The Worker also serves the built frontend (web/dist) as static assets, with an
-# SPA fallback so client-side routes resolve to index.html.
+# SPA fallback so client-side routes resolve to index.html. The Worker runs first for
+# every request (it hands everything else to ASSETS): sign-in is navigations to
+# /auth/*, a browser opening /feed/… should get the feed, and pages on workers.dev
+# must redirect to APP_ORIGIN.
 [assets]
 directory = "../web/dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+run_worker_first = true
 
 [[d1_databases]]
 binding = "DB"
@@ -16,10 +25,21 @@ database_name = "calendizer"
 database_id = "f98d2bd0-9696-4e7e-99e7-85a5d5b07b59"
 migrations_dir = "migrations"
 
+# Local dev port: the Vite dev server (web/) proxies to it, and .dev.vars's
+# APP_ORIGIN names it.
+[dev]
+port = 8790
+
 [vars]
 OPENROUTER_MODEL = "deepseek/deepseek-v4-flash"
+# Sign-in (src/accounts). The certificates are public, copied from
+# https://auth.gpeake.com/saml/metadata; list both old and new during a GAuth key
+# rotation. .dev.vars overrides all three for local development.
+APP_ORIGIN = "https://calendizer.gpeake.com"
+GAUTH_ORIGIN = "https://auth.gpeake.com"
+GAUTH_CERTS = "-----BEGIN CERTIFICATE-----\nMIIETzCCAregAwIBAgIUQTIyLSxY+lMKtuSPlsypAZWXWRIwDQYJKoZIhvcNAQEL\nBQAwNzEYMBYGA1UEAwwPYXV0aC5ncGVha2UuY29tMRswGQYDVQQKDBJHQXV0aCBT\nQU1MIHNpZ25pbmcwHhcNMjYxMTA5MDIxMDMxWhcNMzExMTA5MDIxMDMxWjA3MRgw\nFgYDVQQDDA9hdXRoLmdwZWFrZS5jb20xGzAZBgNVBAoMEkdBdXRoIFNBTUwgc2ln\nbmluZzCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBAKobG6FczKAEssZd\npHx6uw1F5htqb8daARRvo8VZvHQdoLzohPMGki8VNfAMbRakqjun0enh4yOihhVZ\nDSrJjr9YQa5AY5feghGtHDk4THqHVOiniZ47kFP+bHQrKinD4kcwL48UnUi2a0Ic\naMA25VFhWBCKdoKBMPCFL/eBZ5VdTw/LDyHGW9rQSwsIzF1RlOnkOZyAXqjw5XLM\nLEFETjww0s/3nzluYK6NlI5D+f2qU+WzIuRaSJqGO4S35X8q2iNei63yXU5cTCrr\n9nndaa65LoP0GDt3PnWHVpZ0q5riqJ9FkGG0+w/iNRZv9iihE7pVtMR+O2ssQmJc\nqm6o0dnFQ0WBFlfnkIBS5mj8BOLaQ3X1aMojlvkTpdqVBTBB8Et9ywEjuRB3D27g\nqS0urDLbnNTrraLjUowcOUWsK8lcMldCubuujjyBCCJeKjz9xsdVTAs1KFfD8ITt\nJYPF5aF2WGOMj4lPGWlOIgsH/1oE4grTNBP+kbSLQmZ4/mGIIwIDAQABo1MwUTAd\nBgNVHQ4EFgQUsasqlt3BMFxnUpF3/lwtS8+rHFkwHwYDVR0jBBgwFoAUsasqlt3B\nMFxnUpF3/lwtS8+rHFkwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOC\nAYEAHA9475KmGxmg5CotZKyYwI+LKC6SMR4nwWrJyz4G3x+We2L2+zOXnF6waDIq\nPU1L6e8cT+cOurn4d9m3GgL4wN4Xy+H2EgPP979TdXPmTD00MNY1SMMoIoW7fwkP\ncTLROsPgTBDY+v9OzkGgRwmoG3EJZjsw+i5kMmglBoT3zaPaxb6t+lBoTdZEmwEV\ng0Fs1dgC0PNpJlBxVF9qKz4g9XsyknViQxpZVKJ6wL5fi4xir5m0RB8PsHFlAYcS\nDwOojRno/0I+pGhPf9qR6/4H+GKIu+vC6qsbhfJTTbwCrbETwp/uB+J9x1mCmXSb\nrIa3P4kaiM1jQweM8ZXOg79f2PvwyCBG/ldbmKbLcd38sDtcFFuOeoLE+BhE4A7z\nPS7Gx9QCNg8Ige4W3Hlmq0/L8snW4KmUSWqw8m6uUUDRiZjEWg9RAcEqnzha9GIm\nsxnaPezdf3oLRHkF3lt8I0TkFeYGDHJsZ6UFJdhcjSD1bQUQQlfE3WRgktlyR/Zh\no6Y+\n-----END CERTIFICATE-----"
 
 # Secrets (set via .dev.vars locally, `wrangler secret put` in prod):
-#   AUTH_SECRET         - HMAC signing key for session tokens
-#   INVITE_CODE         - required to register
+#   BETTER_AUTH_SECRET  - signs session cookies (openssl rand -hex 32)
+#   INVITE_CODE         - required to register a password account (unset: nobody can)
 #   OPENROUTER_API_KEY  - for /api/smart

@@ -62,24 +62,43 @@ out.conflicts; // constraints in tension, if any
 A Cloudflare Worker (Hono + D1) that persists each user's intents/modes/config,
 solves **on the backend over a rolling 12-month horizon** (cached, recomputed when
 inputs change, with compute-time metrics), publishes a secret ICS feed, and serves
-the frontend as static assets. Auth is invite-gated username/password (PBKDF2 +
-stateless HMAC bearer tokens). The AI endpoint runs server-side via OpenRouter
-(`deepseek/deepseek-v4-flash`).
+the frontend as static assets. The AI endpoint runs server-side via OpenRouter
+(`deepseek/deepseek-v4-flash`). It lives at https://calendizer.gpeake.com (attached in
+the Cloudflare dashboard); the workers.dev address redirects there, except feed URLs,
+which keep working on whichever host they were handed out.
+
+**Accounts** are `api/src/accounts` + `web/src/accounts`, the module shared with
+Decklister and Pyre (Better Auth on D1; see `api/src/accounts/README.md`). Copy changes
+between the apps; don't edit one copy alone.
+
+- A username and password (registering needs `INVITE_CODE`; sessions last 30 days), or
+- GAuth (https://auth.gpeake.com, passkeys) for people it gives the `owner` role on
+  Calendizer (sessions last 12 hours). Typing the email of a GAuth account on the login
+  page goes there, and a browser that last signed in with GAuth goes back by itself
+  when its session ends. A password account moves to GAuth with
+  `node scripts/link-gauth.mjs --remote --user <username> --gauth-id <GAuth user id> --email <GAuth email>`
+  (from `api/`); its calendar and feed stay.
+- The session is a cookie on APP_ORIGIN. Accounts made before this (2026-11) kept their
+  ids and passwords (migration 0004). Each account's `users` row is its profile (the
+  feed secret), made on first use.
+- The feed (`/feed/<secret>.ics`) is the one thing that needs no session: calendar apps
+  fetch it as is.
 
 ```bash
 cd api
 npm install
-cp .dev.vars.example .dev.vars     # set AUTH_SECRET, INVITE_CODE, OPENROUTER_API_KEY
+cp .dev.vars.example .dev.vars     # set BETTER_AUTH_SECRET, INVITE_CODE, OPENROUTER_API_KEY (+ a local GAuth's origin/certs)
 npm run db:migrate                  # apply D1 schema locally
+npm test                            # sign-in wiring (vitest, D1 as node:sqlite)
 cd ../web && npm install && npm run build   # build the SPA the Worker serves
-cd ../api && npm run dev            # http://localhost:8787 (API + SPA + feed)
+cd ../api && npm run dev            # http://localhost:8790 (API + SPA + feed)
 ```
 
-Endpoints (all `/api/*` need a bearer token except register/login):
+Endpoints (all `/api/*` need a session cookie, except the account ones):
 
 | Group | Routes |
 |-------|--------|
-| Auth | `POST /api/auth/register` (invite-gated), `POST /api/auth/login`, `GET /api/auth/me` |
+| Accounts | `GET /api/account`; Better Auth under `/api/auth/*` (`sign-up/email` with `invite`, `sign-in/username`, `sign-in/discover`, `sign-out`, SAML); `GET /auth/gauth?next=` |
 | Config | `GET/PUT /api/config` |
 | Intents | `GET/POST /api/intents`, `GET/PUT/DELETE /api/intents/:id` |
 | Modes | `GET/POST /api/modes`, `PUT/DELETE /api/modes/:id` |
@@ -87,9 +106,13 @@ Endpoints (all `/api/*` need a bearer token except register/login):
 | Solve | `GET /api/solve` (instances+conflicts, `X-Solve-Ms`), `GET /api/metrics` |
 | Feed | `GET /api/feed`, `POST /api/feed/rotate`, public `GET /feed/:secret.ics` |
 
-Deploy: create a D1 db (`wrangler d1 create calendizer`), put its id in
-`api/wrangler.toml`, set secrets (`wrangler secret put …`), `npm run db:migrate:remote`,
-then `wrangler deploy`.
+Deploy (by hand; nothing deploys on push): `git fetch` and make sure you're on
+origin/main, build `web/`, then from `api/` run `npm test`, `npm run db:migrate:remote`
+(new migrations first: the deployed code may need them), and `npm run deploy`. Secrets
+(`wrangler secret put`): `BETTER_AUTH_SECRET`, `INVITE_CODE`, `OPENROUTER_API_KEY`.
+GAuth registration (Admin → Service providers): entity ID
+`https://calendizer.gpeake.com/api/auth/sso/saml2/sp/metadata?providerId=gauth`, ACS URL
+`https://calendizer.gpeake.com/api/auth/sso/saml2/sp/acs/gauth`, role `owner`.
 
 ## Frontend (`web/`)
 
@@ -98,7 +121,8 @@ it renders what `GET /api/solve` returns). Log in/register, manage intents (form
 editor or one-click presets), describe events in natural language (→ `/api/smart`),
 edit config & modes, navigate the 12-month-solved week view, and copy/rotate the
 secret ICS feed URL. The Worker serves the built SPA in production; in dev, run
-`wrangler dev` (`:8787`) and `web` Vite (`:5173`, which proxies `/api` + `/feed`).
+`wrangler dev` (`:8790`) and `web` Vite (`:5173`, which proxies `/api`, `/auth` and
+`/feed`). A GAuth sign-in comes back to `:8790` itself.
 
 ## Architecture (`src/`)
 

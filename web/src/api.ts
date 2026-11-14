@@ -1,6 +1,8 @@
 /**
  * Thin client for the Calendizer Worker API. Same-origin in production (the Worker
- * serves this SPA); in dev, Vite proxies /api and /feed to `wrangler dev`.
+ * serves this SPA); in dev, Vite proxies /api, /auth and /feed to `wrangler dev`.
+ * The session is a cookie; signing in and out is ./accounts (shared with Decklister
+ * and Pyre).
  */
 import type { GlobalConfig, Intent, Mode, Instance, ConflictReport } from 'calendizer';
 
@@ -36,10 +38,7 @@ export interface CalendarPayload {
   computedAt?: string;
   solveMs?: number;
 }
-export interface User {
-  id: string;
-  username: string;
-}
+export type { AccountUser as User } from './accounts/accounts.js';
 export interface FeedInfo {
   url: string;
   rotatedAt: string | null;
@@ -60,44 +59,32 @@ export class ApiError extends Error {
   }
 }
 
-const TOKEN_KEY = 'calendizer_token';
-
-export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-export function setToken(token: string | null) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+/** What to do when the session is gone mid-use (a 401): set by the app. */
+let onUnauthorized: () => void = () => {};
+export function setUnauthorizedHandler(handler: () => void) {
+  onUnauthorized = handler;
 }
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
-  const token = getToken();
-  if (token) headers['Authorization'] = `Bearer ${token}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   const res = await fetch(`/api${path}`, {
     method,
     headers,
+    credentials: 'same-origin',
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    if (res.status === 401) setToken(null);
+    if (res.status === 401) onUnauthorized();
     throw new ApiError(res.status, (data as any)?.error || `Request failed (${res.status})`);
   }
   return data as T;
 }
 
 export const api = {
-  // auth
-  register: (username: string, password: string, invite: string) =>
-    req<{ token: string; user: User }>('POST', '/auth/register', { username, password, invite }),
-  login: (username: string, password: string) =>
-    req<{ token: string; user: User }>('POST', '/auth/login', { username, password }),
-  me: () => req<{ user: User }>('GET', '/auth/me'),
-
   // reads (initial load)
   getConfig: () => req<GlobalConfig>('GET', '/config'),
   listIntents: () => req<Intent[]>('GET', '/intents'),

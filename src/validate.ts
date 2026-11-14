@@ -389,7 +389,8 @@ export interface CredentialInput {
   confirm?: string;
 }
 
-const USERNAME_RE = /^[A-Za-z0-9._-]+$/;
+// The same rule as the server's (api/src/accounts/auth.ts USERNAME).
+const USERNAME_RE = /^[A-Za-z0-9_]+$/;
 
 export function validateCredentials(mode: 'login' | 'register', v: CredentialInput): ValidationResult {
   const b = new Bag();
@@ -398,8 +399,8 @@ export function validateCredentials(mode: 'login' | 'register', v: CredentialInp
   if (!username) b.err('username', 'Enter a username.');
   else if (mode === 'register') {
     if (username.length < 3) b.err('username', 'Username must be at least 3 characters.');
-    if (username.length > 32) b.err('username', 'Username must be 32 characters or fewer.');
-    if (!USERNAME_RE.test(username)) b.err('username', 'Use letters, numbers, dots, underscores, or hyphens only.');
+    if (username.length > 30) b.err('username', 'Username must be 30 characters or fewer.');
+    if (!USERNAME_RE.test(username)) b.err('username', 'Use letters, numbers, or underscores only.');
   }
 
   const password = v.password ?? '';

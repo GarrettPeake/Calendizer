@@ -3,7 +3,7 @@ import react from '@vitejs/plugin-react';
 import path from 'node:path';
 
 // The playground imports the Calendizer library's TYPES directly from ../src.
-// API/feed requests are proxied to the Worker (`wrangler dev` on :8787) in
+// API/feed requests are proxied to the Worker (`wrangler dev` on :8790) in
 // development; in production the Worker serves this built SPA and the API itself.
 export default defineConfig({
   plugins: [react()],
@@ -17,9 +17,13 @@ export default defineConfig({
   },
   server: {
     fs: { allow: [path.resolve(__dirname, '..')] },
-    proxy: {
-      '/api': 'http://localhost:8787',
-      '/feed': 'http://localhost:8787',
-    },
+    // As if the page were on the Worker's origin (its APP_ORIGIN in .dev.vars), which
+    // sign-in requires: the session cookie and the Origin check belong to it.
+    proxy: Object.fromEntries(
+      ['/api', '/auth', '/feed'].map((p) => [
+        p,
+        { target: 'http://localhost:8790', changeOrigin: true, headers: { origin: 'http://localhost:8790' } },
+      ])
+    ),
   },
 });

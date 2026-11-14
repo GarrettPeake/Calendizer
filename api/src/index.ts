@@ -1,9 +1,8 @@
-import { Hono } from 'hono';
-import { cors } from 'hono/cors';
+import { Hono, type MiddlewareHandler } from 'hono';
 import type { Env, Vars } from './env';
+import { createAccounts, type Accounts } from './accounts';
 import type { GlobalConfig, Instance, Intent, Mode, ValidationResult } from '../../src/index';
-import { validateIntent, validateMode, validateConfig, validateCredentials } from '../../src/index';
-import { hashPassword, verifyPassword, signToken, verifyToken } from './auth';
+import { validateIntent, validateMode, validateConfig } from '../../src/index';
 import * as repo from './repo';
 import {
   getStoredCalendar,
@@ -23,72 +22,66 @@ const STALE_FEED_DAYS = 70;
 
 const app = new Hono<{ Bindings: Env; Variables: Vars }>();
 
-app.use('/api/*', cors());
+/* ------------------------------ accounts ------------------------------ */
 
-/* ------------------------------ auth middleware ------------------------------ */
+// Accounts are src/accounts (shared with Decklister and Pyre; see its README): a
+// username and password (registering needs INVITE_CODE), or GAuth for people it gives a
+// role here. Sessions are a cookie on APP_ORIGIN.
+const accountsByEnv = new WeakMap<Env, Accounts>();
+function accountsFor(env: Env): Accounts {
+  let accounts = accountsByEnv.get(env);
+  if (!accounts) {
+    accounts = createAccounts({
+      db: env.DB,
+      appOrigin: env.APP_ORIGIN,
+      secret: env.BETTER_AUTH_SECRET,
+      gauthOrigin: env.GAUTH_ORIGIN,
+      gauthCerts: env.GAUTH_CERTS,
+      signUp: { inviteCode: env.INVITE_CODE },
+      // Everything here needs a sign-in; the only secret link is the feed, which
+      // calendar apps fetch without one.
+      isLinkId: () => false,
+      linkPath: () => '/',
+    });
+    accountsByEnv.set(env, accounts);
+  }
+  return accounts;
+}
 
-const requireAuth = async (c: any, next: any) => {
-  const secret = c.env.AUTH_SECRET;
-  if (!secret) return c.json({ error: 'AUTH_SECRET not configured' }, 500);
-  const header = c.req.header('Authorization') || '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-  const userId = token ? await verifyToken(token, secret) : null;
-  if (!userId) return c.json({ error: 'Unauthorized' }, 401);
-  c.set('userId', userId);
+app.use('*', async (c, next) => {
+  const url = new URL(c.req.url);
+  // A calendar app keeps the feed URL it subscribed to, whichever host that names
+  // (feeds handed out before calendizer.gpeake.com are on workers.dev).
+  if (url.pathname.startsWith('/feed/')) return next();
+  // One address: sessions and GAuth's answers belong to APP_ORIGIN.
+  if (c.env.APP_ORIGIN && url.origin !== c.env.APP_ORIGIN) {
+    return c.redirect(c.env.APP_ORIGIN + url.pathname + url.search, 301);
+  }
+  const accounts = accountsFor(c.env);
+  const refused = accounts.crossOriginPost(c.req.raw);
+  if (refused) return refused;
+  const res = await accounts.route(c.req.raw);
+  if (res) return res;
+  await next();
+});
+
+/** The signed-in account (401 without one), with its profile made on first use. */
+const requireAuth: MiddlewareHandler<{ Bindings: Env; Variables: Vars }> = async (c, next) => {
+  const user = await accountsFor(c.env).userOf(c.req.raw);
+  if (!user) return c.json({ error: 'Unauthorized' }, 401);
+  await repo.ensureProfile(c.env.DB, user.id, user.username ?? user.id);
+  c.set('userId', user.id);
+  c.set('user', user);
   await next();
 };
 
-function feedUrl(c: any, secret: string): string {
-  return `${new URL(c.req.url).origin}/feed/${secret}.ics`;
-}
-function publicUser(u: repo.UserRow) {
-  return { id: u.id, username: u.username };
+function feedUrl(c: { env: Env; req: { url: string } }, secret: string): string {
+  return `${c.env.APP_ORIGIN || new URL(c.req.url).origin}/feed/${secret}.ics`;
 }
 /** First blocking error message, or null. Server rejects on errors; warnings pass. */
 function firstError(r: ValidationResult): string | null {
   return r.errors.length ? r.errors[0].message : null;
 }
-
-/* --------------------------------- auth --------------------------------- */
-
-app.post('/api/auth/register', async (c) => {
-  const secret = c.env.AUTH_SECRET;
-  if (!secret) return c.json({ error: 'AUTH_SECRET not configured' }, 500);
-  if (!c.env.INVITE_CODE) return c.json({ error: 'Registration is disabled (no INVITE_CODE)' }, 403);
-
-  const body = (await c.req.json().catch(() => ({}))) as { username?: string; password?: string; invite?: string };
-  const username = (body.username || '').trim();
-  const password = body.password || '';
-  if (body.invite !== c.env.INVITE_CODE) return c.json({ error: 'Invalid invite code' }, 403);
-  // Mirror the client's username/password rules (invite handled above).
-  const cred = validateCredentials('register', { username, password });
-  const credErr = cred.errors.find((e) => e.field === 'username' || e.field === 'password');
-  if (credErr) return c.json({ error: credErr.message }, 400);
-
-  if (await repo.getUserByUsername(c.env.DB, username)) return c.json({ error: 'Username taken' }, 409);
-
-  const { hash, salt } = await hashPassword(password);
-  const user = await repo.createUser(c.env.DB, username, hash, salt);
-  const token = await signToken(user.id, secret);
-  return c.json({ token, user: publicUser(user) }, 201);
-});
-
-app.post('/api/auth/login', async (c) => {
-  const secret = c.env.AUTH_SECRET;
-  if (!secret) return c.json({ error: 'AUTH_SECRET not configured' }, 500);
-  const body = (await c.req.json().catch(() => ({}))) as { username?: string; password?: string };
-  const user = await repo.getUserByUsername(c.env.DB, (body.username || '').trim());
-  if (!user || !(await verifyPassword(body.password || '', user.password_hash, user.password_salt)))
-    return c.json({ error: 'Invalid username or password' }, 401);
-  const token = await signToken(user.id, secret);
-  return c.json({ token, user: publicUser(user) });
-});
-
-app.get('/api/auth/me', requireAuth, async (c) => {
-  const user = await repo.getUserById(c.env.DB, c.get('userId'));
-  if (!user) return c.json({ error: 'Not found' }, 404);
-  return c.json({ user: publicUser(user) });
-});
 
 /* --------------------------------- config --------------------------------- */
 
@@ -287,8 +280,8 @@ app.post('/api/bugs', requireAuth, async (c) => {
   if (!description) return c.json({ error: 'A description is required' }, 400);
 
   const userId = c.get('userId');
-  const user = await repo.getUserById(c.env.DB, userId);
-  const saved = await repo.createBugReport(c.env.DB, userId, user?.username ?? '', {
+  const user = c.get('user');
+  const saved = await repo.createBugReport(c.env.DB, userId, user.username ?? user.name, {
     description,
     clientDatetime: body.clientDatetime,
     timezone: body.timezone,

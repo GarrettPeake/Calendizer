@@ -3,8 +3,7 @@ import type { GlobalConfig, Intent, Mode, Instance } from 'calendizer';
 import { validateConfig } from 'calendizer';
 import {
   api,
-  getToken,
-  setToken,
+  setUnauthorizedHandler,
   type CalendarPayload,
   type FeedInfo,
   type ModeRecord,
@@ -19,6 +18,7 @@ import { SolveOverlay, type OverlayPhase } from './components/SolveOverlay';
 type SaveStatus = 'saved' | 'processing' | 'saving' | 'error';
 const SAVE_RETRIES = 3;
 import { Login } from './Login';
+import * as accounts from './accounts/accounts.js';
 import { Sidebar } from './components/Sidebar';
 import { WeekCalendar } from './components/WeekCalendar';
 import { IntentEditor, blankIntent } from './components/IntentEditor';
@@ -30,6 +30,19 @@ import { buildProposal, detectTimezone, type Detected } from './lib/detect';
 import { addDays, mondayOf, rangeLabel, weekDates } from './lib/dates';
 
 const NO_FIXED: never[] = [];
+
+// Once per page load, before anything reads the address bar: a GAuth sign-in comes
+// back with a full page load, and this takes ?auth_error= out of the URL.
+const initialAuthError = accounts.takeAuthError();
+// Sessions used to be a bearer token in localStorage; they're a cookie now.
+try {
+  localStorage.removeItem('calendizer_token');
+} catch {
+  // Storage unavailable: nothing to clean up.
+}
+
+/** This page, to come back to after a GAuth sign-in. */
+const here = () => location.pathname + location.search;
 
 function initialTheme(): Theme {
   const saved = localStorage.getItem('calendizer_theme');
@@ -51,6 +64,7 @@ export function App() {
 
   const [user, setUser] = useState<User | null>(null);
   const [booting, setBooting] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(initialAuthError);
 
   const [config, setConfigState] = useState<GlobalConfig | null>(null);
   const [intents, setIntents] = useState<Intent[]>([]);
@@ -95,23 +109,28 @@ export function App() {
     return () => window.removeEventListener('beforeunload', handler);
   }, []);
 
-  /* ---------------- boot: validate token, load everything ---------------- */
+  /* ---------------- boot: who's signed in, load everything ---------------- */
+  // Signed in: load. Not signed in: a browser that last signed in with GAuth goes
+  // straight back there (no clicks while GAuth's own session is fresh), unless that
+  // just failed, was just tried, or the person logged out; otherwise the login page.
+  async function signedIn(): Promise<boolean> {
+    const me = await accounts.me().catch(() => ({ signedIn: false as const }));
+    if (!me.signedIn) return false;
+    setUser(me.user);
+    await loadAll().catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    return true;
+  }
   useEffect(() => {
     (async () => {
-      if (!getToken()) {
-        setBooting(false);
-        return;
-      }
-      try {
-        const me = await api.me();
-        setUser(me.user);
-        await loadAll();
-      } catch {
-        setToken(null);
-      } finally {
-        setBooting(false);
-      }
+      if (!(await signedIn()) && !initialAuthError && accounts.mayAutoSignIn()) return accounts.autoSignIn(here());
+      setBooting(false);
     })();
+    // The session ending mid-use (a 401): back to signing in, the same way.
+    setUnauthorizedHandler(() => {
+      if (accounts.mayAutoSignIn()) return accounts.autoSignIn(here());
+      setAuthError('Your session ended. Log in again.');
+      setUser(null);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -389,9 +408,10 @@ export function App() {
     await guard(api.rotateFeed().then(setFeed));
   }
 
-  function logout() {
-    setToken(null);
+  async function logout() {
+    await accounts.signOut().catch(() => {});
     setUser(null);
+    setAuthError(null);
     setConfigState(null);
     setIntents([]);
     setModes([]);
@@ -443,9 +463,10 @@ export function App() {
     return (
       <>
         <Login
-          onAuthed={(u) => {
-            setUser(u);
-            loadAll().catch((e) => setError(e instanceof Error ? e.message : String(e)));
+          error={authError}
+          onAuthed={() => {
+            setAuthError(null);
+            void signedIn();
           }}
         />
         <ThemeToggle theme={theme} onToggle={toggleTheme} />

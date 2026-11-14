@@ -3,11 +3,14 @@
  */
 import type { GlobalConfig, Instance, Intent, Mode } from '../../src/index';
 
+/**
+ * An account's profile: its feed secret. The account itself (name, password or GAuth)
+ * is Better Auth's "user" row with the same id (src/accounts). password_hash and
+ * password_salt are what accounts were before that; they're always '' now.
+ */
 export interface UserRow {
   id: string;
   username: string;
-  password_hash: string;
-  password_salt: string;
   feed_secret: string;
   feed_rotated_at: string | null;
   created_at: string;
@@ -35,45 +38,30 @@ const now = () => new Date().toISOString();
 
 /* ----------------------------- users ----------------------------- */
 
-export async function createUser(
-  db: D1Database,
-  username: string,
-  passwordHash: string,
-  passwordSalt: string
-): Promise<UserRow> {
-  const id = crypto.randomUUID();
-  const feedSecret = crypto.randomUUID();
+/**
+ * Make the profile and default settings of a signed-in account that has none yet (a
+ * new account; the ones from before Better Auth already have theirs).
+ * `username` only has to be unique: the account's username, or its id.
+ */
+export async function ensureProfile(db: D1Database, userId: string, username: string): Promise<void> {
+  if (await db.prepare(`SELECT 1 FROM users WHERE id = ?`).bind(userId).first()) return;
   const createdAt = now();
-  await db
-    .prepare(
-      `INSERT INTO users (id, username, password_hash, password_salt, feed_secret, feed_rotated_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(id, username, passwordHash, passwordSalt, feedSecret, createdAt, createdAt)
-    .run();
-  await db
-    .prepare(`INSERT INTO user_config (user_id, json) VALUES (?, ?)`)
-    .bind(id, JSON.stringify(defaultConfig()))
-    .run();
-  return {
-    id,
-    username,
-    password_hash: passwordHash,
-    password_salt: passwordSalt,
-    feed_secret: feedSecret,
-    feed_rotated_at: createdAt,
-    created_at: createdAt,
-  };
+  await db.batch([
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO users (id, username, password_hash, password_salt, feed_secret, feed_rotated_at, created_at)
+         VALUES (?, ?, '', '', ?, ?, ?)`
+      )
+      .bind(userId, username, crypto.randomUUID(), createdAt, createdAt),
+    db.prepare(`INSERT OR IGNORE INTO user_config (user_id, json) VALUES (?, ?)`).bind(userId, JSON.stringify(defaultConfig())),
+  ]);
 }
 
-export function getUserByUsername(db: D1Database, username: string): Promise<UserRow | null> {
-  return db.prepare(`SELECT * FROM users WHERE username = ?`).bind(username).first<UserRow>();
-}
 export function getUserById(db: D1Database, id: string): Promise<UserRow | null> {
-  return db.prepare(`SELECT * FROM users WHERE id = ?`).bind(id).first<UserRow>();
+  return db.prepare(`SELECT id, username, feed_secret, feed_rotated_at, created_at FROM users WHERE id = ?`).bind(id).first<UserRow>();
 }
 export function getUserByFeedSecret(db: D1Database, secret: string): Promise<UserRow | null> {
-  return db.prepare(`SELECT * FROM users WHERE feed_secret = ?`).bind(secret).first<UserRow>();
+  return db.prepare(`SELECT id, username, feed_secret, feed_rotated_at, created_at FROM users WHERE feed_secret = ?`).bind(secret).first<UserRow>();
 }
 
 export async function rotateFeedSecret(db: D1Database, userId: string): Promise<string> {

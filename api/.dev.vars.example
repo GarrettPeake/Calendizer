@@ -1,5 +1,10 @@
-# Copy to api/.dev.vars for local `wrangler dev`. Set real values in production with
-# `wrangler secret put <NAME>`. This file is gitignored.
-AUTH_SECRET=change-me-to-a-long-random-string
+# Copy to api/.dev.vars for local `wrangler dev` (port 8790). Set real values in
+# production with `wrangler secret put <NAME>`. This file is gitignored.
+BETTER_AUTH_SECRET=change-me-openssl-rand-hex-32
+APP_ORIGIN=http://localhost:8790
+# A local GAuth (pnpm dev in ~/Projects/GAuth): its origin and its signing
+# certificate (PEM, \n for newlines), from http://localhost:8797/saml/metadata.
+GAUTH_ORIGIN=http://localhost:8797
+GAUTH_CERTS="-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----"
 INVITE_CODE=your-signup-code
 OPENROUTER_API_KEY=sk-or-v1-...

@@ -63,7 +63,7 @@ export function Sidebar(p: Props) {
             {p.instanceCount} events · {p.conflictCount} conflict{p.conflictCount === 1 ? '' : 's'}
           </p>
         </div>
-        <button className="btn tiny ghost" onClick={p.onLogout} title={`Signed in as ${p.user.username}`}>
+        <button className="btn tiny ghost" onClick={p.onLogout} title={`Signed in as ${p.user.name}`}>
           Log out
         </button>
       </div>
