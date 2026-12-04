@@ -43,7 +43,31 @@ The two kinds of account never mix (GAuth's README, "Registering an app"):
 - Sign-up takes only a username and a password. The email is a stand-in under
   `.invalid`, so nobody can claim a real address.
 - A GAuth sign-in never attaches to an existing account by email.
-- GAuth sessions last 12 hours and password sessions 30 days. Neither refreshes.
+
+## Sessions
+
+Both kinds of session last 30 days from their last renewal, and Better Auth renews a
+session at most once a day when it's used, so someone who uses the app at least once
+a month stays signed in.
+
+- **Password sessions** renew without asking anyone.
+- **GAuth sessions** ask GAuth first (`GET <GAUTH_ORIGIN>/api/status`, with
+  `GAUTH_STATUS_KEY`; GAuth's README, "Status check"). This is how disabling someone,
+  removing their role, or recovering their account in GAuth reaches the app within a
+  day:
+  - **yes:** the session is renewed, and the person's roles, email and name are copied
+    from GAuth, as at a sign-in;
+  - **no, or no role here:** the session is deleted, and that request is signed out;
+  - **no answer** (GAuth down, too many checks, a wrong or missing key): the session
+    carries on until its current expiry without being renewed, and the next request
+    asks again. Without `GAUTH_STATUS_KEY` that means GAuth sessions end 30 days after
+    sign-in.
+- A renewal can happen on any request that looks up the session: `userOf()`,
+  `access()`, `/api/account`. Its new cookie has to reach the browser, or the
+  browser's copy still expires 30 days after sign-in. The module's own responses carry
+  it; pass every other response through `withSessionCookies(request, response)`.
+- Don't turn on Better Auth's `cookieCache` (or keep it to a few minutes): a cached
+  session isn't looked up, so it isn't checked.
 
 ## The first GAuth sign-in
 
@@ -76,12 +100,13 @@ person's first GAuth sign-in is one of two things:
    - A D1 binding.
    - Vars: `APP_ORIGIN` (the one address, e.g. `https://pyre.gpeake.com`),
      `GAUTH_ORIGIN` and `GAUTH_CERTS` (from GAuth's app page).
-   - Secret: `BETTER_AUTH_SECRET` (`openssl rand -hex 32`).
+   - Secrets: `BETTER_AUTH_SECRET` (`openssl rand -hex 32`) and `GAUTH_STATUS_KEY`
+     (made on the app's page in GAuth; see Sessions).
    - `run_worker_first` must cover `/api/*` and `/auth/*`.
 4. In the Worker:
    ```js
    const accounts = createAccounts({ db: env.DB, appOrigin: env.APP_ORIGIN, secret: env.BETTER_AUTH_SECRET,
-     gauthOrigin: env.GAUTH_ORIGIN, gauthCerts: env.GAUTH_CERTS,
+     gauthOrigin: env.GAUTH_ORIGIN, gauthCerts: env.GAUTH_CERTS, gauthStatusKey: env.GAUTH_STATUS_KEY,
      isLinkId, linkPath: (id) => `/app/${id}`, describeLink: async (id) => /* a name */ null,
      /* optional: */ signUp: { inviteCode: env.INVITE_CODE } });
    // first: redirect other hosts to APP_ORIGIN, then
@@ -91,6 +116,8 @@ person's first GAuth sign-in is one of two things:
    const access = await accounts.access(request, id); if (!access.ok) return access.response;
    // deleting a link's data (owner only: access.owner === the signed-in user's id):
    await accounts.release(id);
+   // and on the way out, every response (a session renewed on the way gets its cookie):
+   return accounts.withSessionCookies(request, response);
    ```
 5. In the page:
    - Load the link's data. On a 401/403 with `protected: true`:
@@ -112,6 +139,7 @@ person's first GAuth sign-in is one of two things:
    - Entity ID: `<APP_ORIGIN>/api/auth/sso/saml2/sp/metadata?providerId=gauth`
    - ACS URL: `<APP_ORIGIN>/api/auth/sso/saml2/sp/acs/gauth`
 
-   Then grant a role on it to the people who should use GAuth.
+   Then grant a role on it to the people who should use GAuth, make the app's status
+   key on the same page, and store it: `wrangler secret put GAUTH_STATUS_KEY`.
 
 Tests: `test/accounts.test.ts` runs the Worker half against SQLite (`test/d1.ts`).

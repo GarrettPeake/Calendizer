@@ -24,12 +24,14 @@ import * as z from "zod";
 import { hashPassword, verifyPassword } from "./password";
 
 export const GAUTH_PROVIDER = "gauth";
-/** GAuth sessions end on schedule, so disabling someone in GAuth reaches the app within this. */
-const GAUTH_SESSION_SECONDS = 60 * 60 * 12;
-/** Password accounts have nothing upstream to defer to: a month, like most sites. */
-const PASSWORD_SESSION_SECONDS = 60 * 60 * 24 * 30;
-/** Where password sessions are made (anything else, GAuth's answer included, gets the short one). */
-const PASSWORD_PATHS = new Set(["/sign-in/username", "/sign-up/email"]);
+/**
+ * Sessions slide: one used at least once a month never ends. Better Auth renews it
+ * at most once a day (SESSION_RENEW_SECONDS), and a GAuth session's renewal asks
+ * GAuth first (databaseHooks below), so disabling someone, removing their role, or
+ * recovering their account in GAuth reaches the app within a day.
+ */
+const SESSION_SECONDS = 60 * 60 * 24 * 30;
+const SESSION_RENEW_SECONDS = 60 * 60 * 24;
 export const USERNAME = /^[a-zA-Z0-9_]{3,30}$/;
 
 export interface AuthConfig {
@@ -41,6 +43,12 @@ export interface AuthConfig {
   gauthOrigin: string | undefined;
   /** GAuth's signing certificate(s), PEM, all in one string. */
   gauthCerts: string | undefined;
+  /**
+   * This app's key for GAuth's status check (made on the app's page in GAuth; a
+   * secret, GAUTH_STATUS_KEY). Unset, GAuth sessions aren't renewed and end 30 days
+   * after their last renewal.
+   */
+  gauthStatusKey: string | undefined;
   /**
    * Who may make a password account. Left out: anyone. `{ inviteCode }`: whoever
    * sends that code as `invite` with the sign-up. `{}` (a missing code): nobody.
@@ -85,6 +93,36 @@ async function sameSecret(a: string, b: string): Promise<boolean> {
   for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
   return diff === 0;
 }
+
+type GAuthStatus = { active: false } | { active: true; roles: string[]; email: string; emailVerified: boolean; name: string };
+
+/**
+ * Whether a GAuth sign-in this app accepted at `signedInAt` still stands (GAuth's
+ * README, "Status check"): no if the person was disabled, lost their role here, or
+ * recovered their account or removed a passkey since. null if GAuth didn't answer
+ * (down, too many checks, a wrong or missing key): keep what there is, don't extend
+ * it, and ask again later.
+ */
+async function gauthStatus(config: AuthConfig, uid: string, signedInAt: Date): Promise<GAuthStatus | null> {
+  if (!config.gauthStatusKey) {
+    console.error("GAuth status check skipped: GAUTH_STATUS_KEY is not set");
+    return null;
+  }
+  try {
+    const res = await fetch(`${config.gauthOrigin}/api/status?uid=${encodeURIComponent(uid)}&since=${signedInAt.getTime()}`, {
+      headers: { authorization: `Bearer ${config.gauthStatusKey}` },
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (res.ok) return (await res.json()) as GAuthStatus;
+    console.error("GAuth status check failed", res.status, await res.text());
+  } catch (error) {
+    console.error("GAuth status check failed", String(error));
+  }
+  return null;
+}
+
+/** GAuth's roles for this app as a list (one role arrives as a string, several as an array). */
+const roleList = (raw: unknown): string[] => (Array.isArray(raw) ? raw : [raw]).filter((r): r is string => typeof r === "string" && r !== "");
 
 /** Password sign-in endpoints, and the field each names the account by. */
 const PASSWORD_SIGN_IN: Record<string, "email" | "username"> = { "/sign-in/email": "email", "/sign-in/username": "username" };
@@ -188,15 +226,44 @@ export function buildAuth(config: AuthConfig) {
       maxPasswordLength: 128,
       password: { hash: hashPassword, verify: verifyPassword },
     },
-    // The cookie lasts as long as the longest session; databaseHooks below shortens
-    // GAuth's in the database, which is what counts. No refresh: sessions end on schedule.
-    session: { expiresIn: PASSWORD_SESSION_SECONDS, disableSessionRefresh: true },
+    // Sliding, for both kinds of account (SESSION_SECONDS). Leave cookieCache off, or
+    // at most a few minutes: a cached session isn't looked up, so it isn't checked.
+    // Server-side getSession() renews too, so its Set-Cookie has to reach the
+    // browser (./index.ts, userOf), or the cookie still runs out a month after sign-in.
+    session: { expiresIn: SESSION_SECONDS, updateAge: SESSION_RENEW_SECONDS },
     databaseHooks: {
       session: {
-        create: {
-          before: async (session, ctx) => {
-            const seconds = ctx?.path && PASSWORD_PATHS.has(ctx.path) ? PASSWORD_SESSION_SECONDS : GAUTH_SESSION_SECONDS;
-            return { data: { ...session, expiresAt: new Date(Date.now() + seconds * 1000) } };
+        update: {
+          before: async (data, ctx) => {
+            // Only a renewal (it moves expiresAt), with the session being renewed.
+            const current = ctx?.context.session;
+            if (!data.expiresAt || !current) return;
+            const account = await ctx.context.adapter.findOne<{ accountId: string }>({
+              model: "account",
+              where: [{ field: "userId", value: current.user.id }, { field: "providerId", value: GAUTH_PROVIDER }],
+            });
+            // A password account has nothing upstream to ask: it renews.
+            if (!account) return;
+            // createdAt is when GAuth signed the person in here; renewals don't change it.
+            const status = await gauthStatus(config, account.accountId, new Date(current.session.createdAt));
+            // No answer: the session carries on until its current expiry, unrenewed,
+            // and the next request asks again.
+            if (!status) return { data: { expiresAt: current.session.expiresAt } };
+            const roles = status.active ? roleList(status.roles) : [];
+            // A no, or no role here (the same rule as a sign-in, provisionUser below):
+            // ended here and now. The request gets a 401 and the session is gone, so
+            // a copy of the cookie is no use either.
+            if (!status.active || roles.length === 0) {
+              await ctx.context.internalAdapter.deleteSession(current.session.token);
+              return false;
+            }
+            // Roles, email and name follow GAuth between sign-ins too, as at a sign-in.
+            await ctx.context.internalAdapter.updateUser(current.user.id, {
+              roles,
+              email: String(status.email),
+              emailVerified: status.emailVerified === true,
+              name: String(status.name ?? status.email),
+            });
           },
         },
       },
@@ -251,9 +318,7 @@ export function buildAuth(config: AuthConfig) {
         provisionUserOnEveryLogin: true,
         provisionUser: async ({ user, userInfo, provider }) => {
           if (provider.providerId !== GAUTH_PROVIDER) return;
-          // One role arrives as a string, several as an array.
-          const raw = userInfo.roles;
-          const roles = (Array.isArray(raw) ? raw : [raw]).filter((r): r is string => typeof r === "string" && r !== "");
+          const roles = roleList(userInfo.roles);
           const ctx = await auth.$context;
           if (roles.length === 0) {
             // GAuth sends no answer for someone without a role here; don't take one anyway.

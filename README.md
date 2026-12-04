@@ -71,13 +71,16 @@ which keep working on whichever host they were handed out.
 Decklister and Pyre (Better Auth on D1; see `api/src/accounts/README.md`). Copy changes
 between the apps; don't edit one copy alone.
 
-- A username and password (registering needs `INVITE_CODE`; sessions last 30 days), or
+- A username and password (registering needs `INVITE_CODE`), or
 - GAuth (https://auth.gpeake.com, passkeys) for people it gives the `owner` role on
-  Calendizer (sessions last 12 hours). Typing the email of a GAuth account on the login
+  Calendizer. Typing the email of a GAuth account on the login
   page goes there, and a browser that last signed in with GAuth goes back by itself
   when its session ends. A password account moves to GAuth with
   `node scripts/link-gauth.mjs --remote --user <username> --gauth-id <GAuth user id> --email <GAuth email>`
   (from `api/`); its calendar and feed stay.
+- Sessions last 30 days from their last renewal (at most daily, when used). A GAuth
+  session's renewal asks GAuth first (`GAUTH_STATUS_KEY`), so disabling someone or
+  removing their role there reaches Calendizer within a day.
 - The session is a cookie on APP_ORIGIN. Accounts made before this (2026-11) kept their
   ids and passwords (migration 0004). Each account's `users` row is its profile (the
   feed secret), made on first use.
@@ -109,7 +112,8 @@ Endpoints (all `/api/*` need a session cookie, except the account ones):
 Deploy (by hand; nothing deploys on push): `git fetch` and make sure you're on
 origin/main, build `web/`, then from `api/` run `npm test`, `npm run db:migrate:remote`
 (new migrations first: the deployed code may need them), and `npm run deploy`. Secrets
-(`wrangler secret put`): `BETTER_AUTH_SECRET`, `INVITE_CODE`, `OPENROUTER_API_KEY`.
+(`wrangler secret put`): `BETTER_AUTH_SECRET`, `INVITE_CODE`, `OPENROUTER_API_KEY`,
+`GAUTH_STATUS_KEY` (made on Calendizer's page in GAuth).
 GAuth registration (Admin → Service providers): entity ID
 `https://calendizer.gpeake.com/api/auth/sso/saml2/sp/metadata?providerId=gauth`, ACS URL
 `https://calendizer.gpeake.com/api/auth/sso/saml2/sp/acs/gauth`, role `owner`.

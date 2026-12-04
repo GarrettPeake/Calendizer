@@ -89,12 +89,33 @@ export function createAccounts(config: AccountsConfig) {
     return auth;
   }
 
-  async function userOf(req: Request): Promise<SignedInUser | null> {
+  /**
+   * Per request: who's signed in (looked up once, as the lookup can renew the
+   * session and ask GAuth), and the renewed session cookie, until it's put on a
+   * response (withSessionCookies).
+   */
+  const requests = new WeakMap<Request, { user: Promise<SignedInUser | null>; cookies: string[] }>();
+
+  function userOf(req: Request): Promise<SignedInUser | null> {
+    let entry = requests.get(req);
+    if (!entry) {
+      const cookies: string[] = [];
+      entry = { user: lookUp(req, cookies), cookies };
+      requests.set(req, entry);
+    }
+    return entry.user;
+  }
+
+  async function lookUp(req: Request, cookies: string[]): Promise<SignedInUser | null> {
     if (!hasSessionCookie(req)) return null;
     const a = await loadAuth();
     if (!a) return null;
     try {
-      const result = await a.api.getSession({ headers: req.headers });
+      // Sessions slide: once a day this renews the session (asking GAuth first, for
+      // a GAuth account) and hands back a new cookie. Without it the browser's
+      // cookie still runs out a month after sign-in, however much it's used.
+      const { headers, response: result } = await a.api.getSession({ headers: req.headers, returnHeaders: true });
+      cookies.push(...setCookies(headers));
       if (!result) return null;
       const u = result.user as typeof result.user & { username?: string | null; displayUsername?: string | null };
       const gauth = await config.db
@@ -103,9 +124,25 @@ export function createAccounts(config: AccountsConfig) {
         .first();
       return { id: u.id, name: u.displayUsername || u.name, username: u.username ?? null, method: gauth ? "gauth" : "password" };
     } catch (error) {
-      console.error("Session check failed", String(error));
+      // 401: GAuth said no at renewal (the session is deleted). Signed out, like no session.
+      if ((error as { statusCode?: unknown } | null)?.statusCode !== 401) console.error("Session check failed", String(error));
       return null;
     }
+  }
+
+  /**
+   * `res` with the session cookie renewed while answering `req`, if any. Call it on
+   * every response the app sends after userOf() or access() (the module's own
+   * responses already have it); each cookie goes out once.
+   */
+  function withSessionCookies(req: Request, res: Response): Response {
+    const entry = requests.get(req);
+    if (!entry || entry.cookies.length === 0) return res;
+    const cookies = entry.cookies.splice(0);
+    // Responses from fetch() or Response.redirect() have immutable headers.
+    const out = new Response(res.body, res);
+    for (const c of cookies) out.headers.append("Set-Cookie", c);
+    return out;
   }
 
   async function ownerOf(linkId: string): Promise<string | null> {
@@ -121,8 +158,10 @@ export function createAccounts(config: AccountsConfig) {
     const owner = await ownerOf(linkId);
     if (!owner) return { ok: true, owner: null };
     const user = await userOf(req);
-    if (!user) return { ok: false, response: json(401, { error: "Sign in to open this link.", protected: true }) };
-    if (user.id !== owner) return { ok: false, response: json(403, { error: "This link belongs to another account.", protected: true, otherAccount: true }) };
+    if (!user) return { ok: false, response: withSessionCookies(req, json(401, { error: "Sign in to open this link.", protected: true })) };
+    if (user.id !== owner) {
+      return { ok: false, response: withSessionCookies(req, json(403, { error: "This link belongs to another account.", protected: true, otherAccount: true })) };
+    }
     return { ok: true, owner };
   }
 
@@ -229,8 +268,8 @@ export function createAccounts(config: AccountsConfig) {
       if (!a) return json(503, { error: "Accounts are unavailable right now." });
       return a.handler(req);
     }
-    if (pathname === "/api/account" && req.method === "GET") return account(req);
-    if (pathname === "/api/account/links" && req.method === "POST") return claim(req);
+    if (pathname === "/api/account" && req.method === "GET") return withSessionCookies(req, await account(req));
+    if (pathname === "/api/account/links" && req.method === "POST") return withSessionCookies(req, await claim(req));
     if (pathname === "/auth/gauth" && req.method === "GET") return startGAuth(req);
     if (pathname === "/auth/error" && req.method === "GET") return gauthError(req);
     if (pathname === "/api/account" || pathname.startsWith("/api/account/") || pathname.startsWith("/auth/")) {
@@ -255,7 +294,7 @@ export function createAccounts(config: AccountsConfig) {
     return foreign ? json(403, { error: "Cross-origin request refused." }) : null;
   }
 
-  return { route, access, userOf, crossOriginPost, release };
+  return { route, access, userOf, withSessionCookies, crossOriginPost, release };
 }
 
 export type Accounts = ReturnType<typeof createAccounts>;

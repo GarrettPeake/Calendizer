@@ -3,7 +3,7 @@
 // any host. src/accounts itself is tested where it lives (Decklister, Pyre).
 import { DatabaseSync } from "node:sqlite";
 import { readdirSync, readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import app from "../src/index";
 import type { Env } from "../src/env";
 import { d1 } from "./d1.ts";
@@ -32,6 +32,7 @@ function makeEnv(db: DatabaseSync, over: Partial<Env> = {}): Env {
     GAUTH_CERTS: CERTS,
     BETTER_AUTH_SECRET: "test-secret-test-secret-test-secret-0123456789",
     INVITE_CODE: "LET-ME-IN",
+    GAUTH_STATUS_KEY: "test-status-key",
     ...over,
   };
 }
@@ -147,6 +148,74 @@ describe("sessions", () => {
     expect((await b("/api/config")).status).toBe(200);
     expect((await b("/api/auth/sign-out", { method: "POST", json: {} })).status).toBe(200);
     expect((await b("/api/config")).status).toBe(401);
+  });
+});
+
+describe("GAuth sessions slide, and GAuth decides at each daily renewal", () => {
+  const DAY = 86_400_000;
+  let answer: () => Response | Promise<Response>;
+  let asked: { url: URL; authorization: string | null }[];
+  beforeEach(() => {
+    asked = [];
+    answer = () => Response.json({ active: true, roles: ["owner"], email: "me@example.com", emailVerified: true, name: "Me" });
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      asked.push({ url: new URL(String(input)), authorization: new Headers(init?.headers).get("authorization") });
+      return answer();
+    });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  /** A signed-in GAuth account (made directly in D1), its session last renewed two days ago. */
+  async function gauthUser(username: string) {
+    const b = browser();
+    await b("/api/auth/sign-up/email", { method: "POST", json: { username, password: "correct horse", invite: "LET-ME-IN" } });
+    const { id } = sqlite.prepare(`SELECT "id" FROM "user" WHERE "username" = ?`).get(username) as { id: string };
+    const now = new Date().toISOString();
+    sqlite.prepare(`DELETE FROM "account" WHERE "userId" = ?`).run(id);
+    sqlite.prepare(`INSERT INTO "account" ("id", "accountId", "providerId", "userId", "createdAt", "updatedAt") VALUES (?, ?, 'gauth', ?, ?, ?)`).run(`acct-${id}`, `uid-${id}`, id, now, now);
+    sqlite.prepare(`UPDATE "session" SET "expiresAt" = ? WHERE "userId" = ?`).run(new Date(Date.now() + 28 * DAY).toISOString(), id);
+    const session = () => sqlite.prepare(`SELECT "createdAt", "expiresAt" FROM "session" WHERE "userId" = ?`).get(id) as { createdAt: string; expiresAt: string } | undefined;
+    return { b, id, session };
+  }
+
+  it("a request after a day asks GAuth, renews, and sends the renewed cookie with the answer", async () => {
+    const { b, id, session } = await gauthUser("gauth_owner");
+    const res = await b("/api/config");
+    expect(res.status).toBe(200);
+    expect(asked).toHaveLength(1);
+    expect(asked[0].url.origin + asked[0].url.pathname).toBe("https://auth.test/api/status");
+    expect(asked[0].url.searchParams.get("uid")).toBe(`uid-${id}`);
+    expect(Number(asked[0].url.searchParams.get("since"))).toBe(new Date(session()!.createdAt).getTime());
+    expect(asked[0].authorization).toBe("Bearer test-status-key");
+    expect(new Date(session()!.expiresAt).getTime() - Date.now()).toBeGreaterThan(30 * DAY - 60_000);
+    expect(res.headers.getSetCookie().some((c) => /session_token=[^;]/.test(c) && /Max-Age=2592000/i.test(c))).toBe(true);
+    // Renewed: the next request within the day asks nothing.
+    expect((await b("/api/config")).status).toBe(200);
+    expect(asked).toHaveLength(1);
+  });
+
+  it("signs out when GAuth says no, or leaves no role here", async () => {
+    for (const [username, status] of [
+      ["gauth_gone", { active: false }],
+      ["gauth_norole", { active: true, roles: [], email: "x@example.com", emailVerified: true, name: "X" }],
+    ] as const) {
+      const { b, session } = await gauthUser(username);
+      answer = () => Response.json(status);
+      expect((await b("/api/config")).status).toBe(401);
+      expect(session()).toBeUndefined();
+    }
+  });
+
+  it("stays signed in, unrenewed, while GAuth doesn't answer", async () => {
+    const { b, session } = await gauthUser("gauth_waiting");
+    const expiry = session()!.expiresAt;
+    answer = () => new Response("down", { status: 503 });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await b("/api/config")).status).toBe(200);
+    expect(session()!.expiresAt).toBe(expiry);
   });
 });
 

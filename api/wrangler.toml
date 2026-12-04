@@ -41,5 +41,7 @@ GAUTH_CERTS = "-----BEGIN CERTIFICATE-----\nMIIETzCCAregAwIBAgIUQTIyLSxY+lMKtuSP
 
 # Secrets (set via .dev.vars locally, `wrangler secret put` in prod):
 #   BETTER_AUTH_SECRET  - signs session cookies (openssl rand -hex 32)
+#   GAUTH_STATUS_KEY    - Calendizer's status key from its page in GAuth (asked at each
+#                         daily session renewal; unset: GAuth sessions end 30 days after sign-in)
 #   INVITE_CODE         - required to register a password account (unset: nobody can)
 #   OPENROUTER_API_KEY  - for /api/smart

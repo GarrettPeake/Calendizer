@@ -37,6 +37,7 @@ function accountsFor(env: Env): Accounts {
       secret: env.BETTER_AUTH_SECRET,
       gauthOrigin: env.GAUTH_ORIGIN,
       gauthCerts: env.GAUTH_CERTS,
+      gauthStatusKey: env.GAUTH_STATUS_KEY,
       signUp: { inviteCode: env.INVITE_CODE },
       // Everything here needs a sign-in; the only secret link is the feed, which
       // calendar apps fetch without one.
@@ -335,4 +336,11 @@ app.get('/feed/:file', async (c) => {
 app.get('/api/*', (c) => c.json({ error: 'Not found' }, 404));
 app.all('*', (c) => c.env.ASSETS.fetch(c.req.raw));
 
-export default app;
+export default {
+  // A session renewed while answering (requireAuth looks it up, and once a day that
+  // renews it): its new cookie goes out with the response, or the browser's copy
+  // still expires a month after sign-in. Outside Hono, because setting c.res in a
+  // middleware replaces the new response's Set-Cookie with the old one's.
+  fetch: async (request: Request, env: Env, ctx?: ExecutionContext) =>
+    accountsFor(env).withSessionCookies(request, await app.fetch(request, env, ctx)),
+} satisfies ExportedHandler<Env>;
